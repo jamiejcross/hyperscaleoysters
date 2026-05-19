@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hyperscaling Oysters</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; color: #fff; font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace; overflow-x: hidden; }
+  #root { min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 40px 20px 60px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useMemo } = React;
+
+// --- CONSTANTS ---
+const LOCH_VOLUME_M3 = 7_704_143;
+const LOCH_SURFACE_M2 = 671_450;
+const LOCH_LENGTH_M = 2100;
+const OYSTER_VOL_M3 = 0.00018;
+const OYSTER_FOOTPRINT_M2 = 0.006;
+const MAX_OYSTERS = Math.floor(LOCH_VOLUME_M3 / OYSTER_VOL_M3); // ~42.8 billion
+const SEABED_COVER_3L = Math.floor((LOCH_SURFACE_M2 / OYSTER_FOOTPRINT_M2) * 3);
+
+// Lee et al. (2024) carbon budget per oyster per year
+const NET_CARBON_G = 1.5;       // g C per oyster/yr
+const NET_CO2_G = 5.5;          // g CO2 per oyster/yr
+const SHELL_C_G = 1.4;          // g C deposited in shell
+const BIODEPOSIT_C_G = 0.9;     // g C deposited in sediment
+const RESP_CO2_G = 1.7;         // g C released via respiration
+const CALC_CO2_G = 0.8;         // g C released via calcification
+const FILTRATION_L_DAY = 120;   // litres per oyster per day
+const OLYMPIC_POOL_L = 2_500_000;
+
+// Loch outline (plan view, normalised 0-1 coordinates)
+// Left bank (west) and right bank (east), head=top, entrance=bottom
+const lochOutline = [
+  // [x_left, x_right, y] — y=0 is head (north), y=1 is entrance (south)
+  [0.48, 0.52, 0.00],
+  [0.42, 0.58, 0.03],
+  [0.38, 0.62, 0.06],
+  [0.33, 0.67, 0.10],
+  [0.30, 0.70, 0.15],
+  [0.28, 0.72, 0.20],
+  [0.27, 0.74, 0.25],
+  [0.26, 0.75, 0.30],
+  [0.25, 0.76, 0.35],
+  [0.24, 0.76, 0.40],  // narrows at Sgeir nam Baig
+  [0.26, 0.74, 0.43],
+  [0.24, 0.76, 0.46],
+  [0.23, 0.77, 0.50],  // harbour area
+  [0.22, 0.78, 0.55],
+  [0.22, 0.78, 0.60],  // main basin
+  [0.23, 0.77, 0.65],
+  [0.24, 0.76, 0.70],
+  [0.26, 0.74, 0.75],
+  [0.28, 0.72, 0.80],
+  [0.32, 0.68, 0.85],
+  [0.36, 0.64, 0.90],  // narrowing to Kyle Point
+  [0.40, 0.60, 0.93],
+  [0.43, 0.57, 0.96],
+  [0.45, 0.55, 0.98],  // Kyle Point sill
+  [0.43, 0.57, 1.00],  // opens to Sound of Mull
+];
+
+// Depth profile along centreline (for fill visualisation)
+const depthProfile = [
+  [0.00, 0], [0.05, 1.2], [0.12, 2.0], [0.17, 3.7],
+  [0.26, 9.1], [0.31, 7.6], [0.36, 10.0], [0.40, 5.8],
+  [0.45, 11.6], [0.50, 12.8], [0.55, 12.5], [0.64, 22.5],
+  [0.71, 30.0], [0.76, 35.0], [0.81, 25.5], [0.86, 20.0],
+  [0.89, 14.6], [0.93, 10.0], [0.96, 11.9], [0.98, 1.0],
+  [1.00, 0.2],
+];
+
+// Oyster SVG micro-icon path (simple shell outline)
+const oysterPath = "M0,-4 C2,-4.5 4,-3.5 5,-2 C6,-0.5 5.5,1.5 4,3 C2.5,4.5 0,5 -2,4.5 C-4,4 -5,2.5 -5,0.5 C-5,-1.5 -3.5,-3.5 0,-4 Z M-3,-2 C-1.5,0 0,2 2,3 M-2.5,-1 C-0.5,1 1,2.5 3,2 M-4,0 C-2,1.5 0,3 2,4";
+
+function formatNumber(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + ' billion';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + ' million';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return n.toLocaleString();
+}
+
+function formatWeight(grams) {
+  if (grams >= 1e6) return (grams / 1e6).toFixed(1) + ' t';
+  if (grams >= 1e3) return (grams / 1e3).toFixed(1) + ' kg';
+  return grams.toFixed(0) + ' g';
+}
+
+// --- LOCH MAP COMPONENT ---
+function LochMap({ oysterCount, width = 300, height = 520 }) {
+  const svgRef = useRef(null);
+  const pad = 30;
+  const mapW = width - pad * 2;
+  const mapH = height - pad * 2;
+
+  const fillFraction = Math.min(1, oysterCount / MAX_OYSTERS);
+  // How far up the loch the oysters fill (from bottom/deepest)
+  // Sort depth profile by depth descending, fill deepest first
+  const fillLevel = useMemo(() => {
+    // Volume-based fill: what fraction of depth is filled
+    return Math.pow(fillFraction, 0.4); // non-linear: fills wide basin before shallow edges
+  }, [fillFraction]);
+
+  useEffect(() => {
+    if (!svgRef.current) return;
+    const svg = d3.select(svgRef.current);
+    svg.selectAll('*').remove();
+
+    const defs = svg.append('defs');
+
+    // Glow filter
+    const glow = defs.append('filter').attr('id', 'glow');
+    glow.append('feGaussianBlur').attr('stdDeviation', '2').attr('result', 'blur');
+    const merge = glow.append('feMerge');
+    merge.append('feMergeNode').attr('in', 'blur');
+    merge.append('feMergeNode').attr('in', 'SourceGraphic');
+
+    // Build loch path
+    const leftPts = lochOutline.map(([xl, _, y]) => [pad + xl * mapW, pad + y * mapH]);
+    const rightPts = lochOutline.map(([_, xr, y]) => [pad + xr * mapW, pad + y * mapH]).reverse();
+
+    const lineGen = d3.line().curve(d3.curveBasisClosed);
+    const outlinePts = [...leftPts, ...rightPts];
+
+    // Fill area (oysters in loch)
+    if (fillFraction > 0.0001) {
+      // Clip to loch shape
+      const clipId = 'loch-clip';
+      defs.append('clipPath').attr('id', clipId)
+        .append('path').attr('d', lineGen(outlinePts));
+
+      // Fill gradient from bottom
+      const grad = defs.append('linearGradient')
+        .attr('id', 'fill-grad').attr('x1', 0).attr('y1', 0).attr('x2', 0).attr('y2', 1);
+
+      const topStop = Math.max(0, 1 - fillLevel);
+      grad.append('stop').attr('offset', topStop).attr('stop-color', '#fff').attr('stop-opacity', 0);
+      grad.append('stop').attr('offset', Math.min(1, topStop + 0.08)).attr('stop-color', '#fff').attr('stop-opacity', 0.04 + fillFraction * 0.25);
+      grad.append('stop').attr('offset', 1).attr('stop-color', '#fff').attr('stop-opacity', 0.06 + fillFraction * 0.35);
+
+      svg.append('rect')
+        .attr('x', 0).attr('y', 0).attr('width', width).attr('height', height)
+        .attr('fill', 'url(#fill-grad)')
+        .attr('clip-path', `url(#${clipId})`);
+    }
+
+    // Loch outline
+    svg.append('path')
+      .attr('d', lineGen(outlinePts))
+      .attr('fill', 'none')
+      .attr('stroke', '#fff')
+      .attr('stroke-width', 1.5)
+      .attr('filter', 'url(#glow)');
+
+    // Place oyster icons
+    const oysterScale = Math.min(1, Math.max(0.3, Math.log10(Math.max(1, oysterCount)) / 10));
+    const numIcons = Math.min(500, Math.max(0, Math.floor(Math.pow(oysterCount, 0.35))));
+
+    if (numIcons > 0 && oysterCount >= 100) {
+      const iconGroup = svg.append('g').attr('opacity', Math.min(0.9, 0.15 + fillFraction * 2));
+
+      // Scatter oyster icons inside loch shape
+      const rng = d3.randomLcg(42);
+      const rand = d3.randomUniform.source(rng)(0, 1);
+
+      let placed = 0;
+      let attempts = 0;
+      while (placed < numIcons && attempts < numIcons * 8) {
+        attempts++;
+        const py = rand();
+        const px = rand();
+
+        // Check if point is inside loch
+        // Find the outline bounds at this y
+        let inside = false;
+        for (let i = 0; i < lochOutline.length - 1; i++) {
+          const [xl1, xr1, y1] = lochOutline[i];
+          const [xl2, xr2, y2] = lochOutline[i + 1];
+          if (py >= y1 && py <= y2) {
+            const t = (py - y1) / (y2 - y1);
+            const xl = xl1 + (xl2 - xl1) * t;
+            const xr = xr1 + (xr2 - xr1) * t;
+            if (px > xl + 0.02 && px < xr - 0.02) {
+              inside = true;
+            }
+            break;
+          }
+        }
+
+        if (inside) {
+          const sx = pad + px * mapW;
+          const sy = pad + py * mapH;
+          const s = 0.4 + rand() * 0.4;
+          const rot = rand() * 360;
+          iconGroup.append('path')
+            .attr('d', oysterPath)
+            .attr('transform', `translate(${sx},${sy}) scale(${s}) rotate(${rot})`)
+            .attr('fill', 'none')
+            .attr('stroke', '#fff')
+            .attr('stroke-width', 0.5);
+          placed++;
+        }
+      }
+    }
+
+    // Labels
+    svg.append('text').attr('x', width / 2).attr('y', pad - 10)
+      .attr('text-anchor', 'middle').attr('fill', '#666').attr('font-size', 10)
+      .text('HEAD (N)');
+
+    svg.append('text').attr('x', width / 2).attr('y', height - 5)
+      .attr('text-anchor', 'middle').attr('fill', '#666').attr('font-size', 10)
+      .text('KYLE POINT (S)');
+
+    // Harbour marker
+    const harbourY = 0.50;
+    const harbourPt = lochOutline.find(([,,y]) => y >= harbourY);
+    if (harbourPt) {
+      const hx = pad + harbourPt[0] * mapW - 4;
+      const hy = pad + harbourY * mapH;
+      svg.append('circle').attr('cx', hx).attr('cy', hy).attr('r', 2.5)
+        .attr('fill', 'none').attr('stroke', '#666').attr('stroke-width', 0.8);
+      svg.append('text').attr('x', hx - 8).attr('y', hy + 3)
+        .attr('text-anchor', 'end').attr('fill', '#555').attr('font-size', 8)
+        .text('Harbour');
+    }
+
+    // Scale bar
+    const scaleY = height - 22;
+    const kmPx = mapW * (1000 / LOCH_LENGTH_M) * (mapH / mapW > 1 ? 0.55 : 1);
+    svg.append('line').attr('x1', pad).attr('y1', scaleY).attr('x2', pad + kmPx).attr('y2', scaleY)
+      .attr('stroke', '#555').attr('stroke-width', 0.8);
+    svg.append('line').attr('x1', pad).attr('y1', scaleY - 3).attr('x2', pad).attr('y2', scaleY + 3)
+      .attr('stroke', '#555').attr('stroke-width', 0.8);
+    svg.append('line').attr('x1', pad + kmPx).attr('y1', scaleY - 3).attr('x2', pad + kmPx).attr('y2', scaleY + 3)
+      .attr('stroke', '#555').attr('stroke-width', 0.8);
+    svg.append('text').attr('x', pad + kmPx / 2).attr('y', scaleY + 12)
+      .attr('text-anchor', 'middle').attr('fill', '#555').attr('font-size', 8)
+      .text('500 m');
+
+  }, [oysterCount, fillFraction, fillLevel, mapW, mapH, width, height]);
+
+  return React.createElement('svg', {
+    ref: svgRef,
+    width: width,
+    height: height,
+    style: { display: 'block' }
+  });
+}
+
+// --- CROSS SECTION COMPONENT ---
+function CrossSection({ oysterCount, width = 600, height = 140 }) {
+  const svgRef = useRef(null);
+  const fillFraction = Math.min(1, oysterCount / MAX_OYSTERS);
+
+  useEffect(() => {
+    if (!svgRef.current) return;
+    const svg = d3.select(svgRef.current);
+    svg.selectAll('*').remove();
+
+    const pad = { l: 40, r: 20, t: 15, b: 25 };
+    const w = width - pad.l - pad.r;
+    const h = height - pad.t - pad.b;
+
+    const x = d3.scaleLinear().domain([0, 1]).range([pad.l, pad.l + w]);
+    const y = d3.scaleLinear().domain([0, 38]).range([pad.t, pad.t + h]);
+
+    // Water surface
+    svg.append('line')
+      .attr('x1', pad.l).attr('y1', y(0)).attr('x2', pad.l + w).attr('y2', y(0))
+      .attr('stroke', '#444').attr('stroke-width', 0.5);
+
+    // Seabed profile
+    const lineGen = d3.line()
+      .x(d => x(d[0]))
+      .y(d => y(d[1]))
+      .curve(d3.curveCatmullRom);
+
+    const areaGen = d3.area()
+      .x(d => x(d[0]))
+      .y0(y(38))
+      .y1(d => y(d[1]))
+      .curve(d3.curveCatmullRom);
+
+    // Seabed fill
+    svg.append('path')
+      .attr('d', areaGen(depthProfile))
+      .attr('fill', '#111');
+
+    // Oyster fill level
+    if (fillFraction > 0.0001) {
+      const defs = svg.append('defs');
+      const clipId = 'xsec-clip';
+
+      // Clip to area above seabed, below water
+      const clipPath = defs.append('clipPath').attr('id', clipId);
+      const clipPts = [...depthProfile.map(d => [x(d[0]), y(d[1])]),
+                        [x(1), y(0)], [x(0), y(0)]];
+      clipPath.append('polygon')
+        .attr('points', clipPts.map(p => p.join(',')).join(' '));
+
+      // Fill from bottom
+      const fillTop = y(0) + (1 - Math.pow(fillFraction, 0.3)) * h;
+      svg.append('rect')
+        .attr('x', pad.l).attr('y', fillTop)
+        .attr('width', w).attr('height', y(38) - fillTop)
+        .attr('fill', '#fff').attr('opacity', 0.06 + fillFraction * 0.2)
+        .attr('clip-path', `url(#${clipId})`);
+    }
+
+    // Seabed line
+    svg.append('path')
+      .attr('d', lineGen(depthProfile))
+      .attr('fill', 'none')
+      .attr('stroke', '#fff')
+      .attr('stroke-width', 1);
+
+    // Depth labels
+    [0, 10, 20, 35].forEach(d => {
+      svg.append('text').attr('x', pad.l - 5).attr('y', y(d) + 3)
+        .attr('text-anchor', 'end').attr('fill', '#555').attr('font-size', 8)
+        .text(d + 'm');
+      if (d > 0) {
+        svg.append('line')
+          .attr('x1', pad.l).attr('y1', y(d)).attr('x2', pad.l + w).attr('y2', y(d))
+          .attr('stroke', '#222').attr('stroke-width', 0.3).attr('stroke-dasharray', '2 4');
+      }
+    });
+
+    // N-S labels
+    svg.append('text').attr('x', pad.l).attr('y', pad.t + h + 18)
+      .attr('fill', '#555').attr('font-size', 8).text('N');
+    svg.append('text').attr('x', pad.l + w).attr('y', pad.t + h + 18)
+      .attr('text-anchor', 'end').attr('fill', '#555').attr('font-size', 8).text('S');
+
+  }, [oysterCount, fillFraction, width, height]);
+
+  return React.createElement('svg', {
+    ref: svgRef, width, height,
+    style: { display: 'block' }
+  });
+}
+
+// --- STAT CARD ---
+function Stat({ label, value, unit, sub }) {
+  return React.createElement('div', { style: {
+    flex: '1 1 140px', padding: '12px 0', borderBottom: '1px solid #222'
+  }},
+    React.createElement('div', { style: { fontSize: 10, color: '#666', letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 4 }}, label),
+    React.createElement('div', { style: { fontSize: 22, fontWeight: 300, color: '#fff', fontFamily: "'SF Mono', monospace" }},
+      value,
+      unit && React.createElement('span', { style: { fontSize: 12, color: '#666', marginLeft: 4 }}, unit)
+    ),
+    sub && React.createElement('div', { style: { fontSize: 10, color: '#444', marginTop: 2 }}, sub)
+  );
+}
+
+// --- MILESTONE MARKERS ---
+function Milestones({ oysterCount }) {
+  const milestones = [
+    { n: 10_000, label: 'Small restoration' },
+    { n: 100_000, label: 'Pilot reef' },
+    { n: 1_000_000, label: '1 million' },
+    { n: 10_000_000, label: 'Major reef system' },
+    { n: SEABED_COVER_3L, label: 'Full seabed (3 layers)' },
+    { n: 1_000_000_000, label: '1 billion' },
+    { n: MAX_OYSTERS, label: 'Loch completely filled' },
+  ];
+
+  return React.createElement('div', { style: { width: '100%', maxWidth: 660, margin: '0 auto' }},
+    milestones.map((m, i) => {
+      const reached = oysterCount >= m.n;
+      const current = i === milestones.length - 1 ? oysterCount >= m.n :
+        oysterCount >= m.n && oysterCount < milestones[i + 1].n;
+      return React.createElement('div', {
+        key: i,
+        style: {
+          display: 'flex', alignItems: 'center', gap: 10, padding: '3px 0',
+          opacity: reached ? 1 : 0.25,
+        }
+      },
+        React.createElement('div', { style: {
+          width: 6, height: 6, borderRadius: '50%',
+          border: '1px solid ' + (reached ? '#fff' : '#444'),
+          background: current ? '#fff' : 'transparent',
+          flexShrink: 0,
+        }}),
+        React.createElement('div', { style: { fontSize: 11, color: reached ? '#999' : '#444', flex: 1 }}, m.label),
+        React.createElement('div', { style: { fontSize: 10, color: reached ? '#666' : '#333', fontFamily: "'SF Mono', monospace" }}, formatNumber(m.n)),
+      );
+    })
+  );
+}
+
+// --- MAIN APP ---
+function App() {
+  const [sliderVal, setSliderVal] = useState(4); // log10 scale, starts at 10,000
+
+  // Logarithmic slider: 0 = 1, 10.63 = 42.8 billion
+  const maxLog = Math.log10(MAX_OYSTERS);
+  const oysterCount = Math.round(Math.pow(10, sliderVal));
+  const clamped = Math.min(oysterCount, MAX_OYSTERS);
+
+  // Calculated stats
+  const reefAreaM2 = Math.min(LOCH_SURFACE_M2, (clamped * OYSTER_FOOTPRINT_M2) / 3);
+  const filtrationLDay = clamped * FILTRATION_L_DAY;
+  const filtrationPools = filtrationLDay / OLYMPIC_POOL_L;
+  const netCarbonKg = (clamped * NET_CARBON_G) / 1000;
+  const netCO2Kg = (clamped * NET_CO2_G) / 1000;
+  const volumeFraction = (clamped * OYSTER_VOL_M3) / LOCH_VOLUME_M3;
+
+  return React.createElement('div', { style: { width: '100%', maxWidth: 720, margin: '0 auto' }},
+
+    // Title
+    React.createElement('div', { style: { textAlign: 'center', marginBottom: 30 }},
+      React.createElement('h1', { style: {
+        fontSize: 16, fontWeight: 400, letterSpacing: '0.2em', textTransform: 'uppercase',
+        color: '#fff', margin: 0,
+      }}, 'Hyperscaling Oysters'),
+      React.createElement('div', { style: {
+        fontSize: 11, color: '#555', letterSpacing: '0.15em', marginTop: 4,
+      }}, 'spatial data and oyster projections for\nLoch Aline, Morvern, West Highlands, Scotland'),
+      React.createElement('div', { style: {
+        fontSize: 10, color: '#333', marginTop: 6, fontStyle: 'italic',
+      }}, 'Ostrea edulis — European flat oyster'),
+    ),
+
+    // Main layout: map + stats
+    React.createElement('div', { style: {
+      display: 'flex', gap: 30, alignItems: 'flex-start', flexWrap: 'wrap',
+      justifyContent: 'center', marginBottom: 20,
+    }},
+
+      // Loch map
+      React.createElement('div', null,
+        React.createElement(LochMap, { oysterCount: clamped, width: 260, height: 480 }),
+      ),
+
+      // Stats panel
+      React.createElement('div', { style: { flex: '1 1 320px', maxWidth: 400, minWidth: 280 }},
+
+        // Counter
+        React.createElement('div', { style: {
+          borderBottom: '1px solid #333', paddingBottom: 16, marginBottom: 12,
+        }},
+          React.createElement('div', { style: {
+            fontSize: 10, color: '#666', letterSpacing: '0.1em', textTransform: 'uppercase',
+            marginBottom: 6,
+          }}, 'OYSTERS'),
+          React.createElement('div', { style: {
+            fontSize: 36, fontWeight: 200, color: '#fff', lineHeight: 1,
+            fontFamily: "'SF Mono', monospace",
+          }}, formatNumber(clamped)),
+          React.createElement('div', { style: {
+            fontSize: 10, color: '#333', marginTop: 4,
+          }}, clamped.toLocaleString() + ' individuals'),
+        ),
+
+        // Slider
+        React.createElement('div', { style: { marginBottom: 20 }},
+          React.createElement('input', {
+            type: 'range',
+            min: 0,
+            max: maxLog,
+            step: 0.01,
+            value: sliderVal,
+            onChange: (e) => setSliderVal(parseFloat(e.target.value)),
+            style: {
+              width: '100%', appearance: 'none', background: '#222',
+              height: 2, outline: 'none', cursor: 'pointer',
+              accentColor: '#fff',
+            },
+          }),
+          React.createElement('div', { style: {
+            display: 'flex', justifyContent: 'space-between',
+            fontSize: 9, color: '#444', marginTop: 4,
+          }},
+            React.createElement('span', null, '1'),
+            React.createElement('span', null, '1k'),
+            React.createElement('span', null, '1m'),
+            React.createElement('span', null, '1bn'),
+            React.createElement('span', null, '42.8bn'),
+          ),
+        ),
+
+        // Stats grid
+        React.createElement('div', { style: {
+          display: 'flex', flexWrap: 'wrap', gap: '0 24px',
+        }},
+          React.createElement(Stat, {
+            label: 'Reef area',
+            value: reefAreaM2 >= 10000 ? (reefAreaM2 / 10000).toFixed(1) : Math.round(reefAreaM2).toLocaleString(),
+            unit: reefAreaM2 >= 10000 ? 'ha' : 'm²',
+            sub: reefAreaM2 >= LOCH_SURFACE_M2 * 0.99 ? '⬛ full seabed coverage' :
+                 (reefAreaM2 / LOCH_SURFACE_M2 * 100).toFixed(2) + '% of seabed',
+          }),
+          React.createElement(Stat, {
+            label: 'Daily filtration',
+            value: filtrationPools >= 1 ? filtrationPools.toFixed(1) : (filtrationLDay / 1000).toFixed(0),
+            unit: filtrationPools >= 1 ? 'Olympic pools' : 'kL',
+            sub: (filtrationLDay / 1e6).toFixed(1) + ' million litres/day',
+          }),
+          React.createElement(Stat, {
+            label: 'Net carbon / yr',
+            value: netCarbonKg >= 1000 ? (netCarbonKg / 1000).toFixed(1) : netCarbonKg.toFixed(1),
+            unit: netCarbonKg >= 1000 ? 't C' : 'kg C',
+            sub: (netCO2Kg >= 1000 ? (netCO2Kg / 1000).toFixed(1) + ' t' : netCO2Kg.toFixed(1) + ' kg') + ' CO₂ eq.',
+          }),
+          React.createElement(Stat, {
+            label: 'Loch volume filled',
+            value: volumeFraction >= 0.01 ? (volumeFraction * 100).toFixed(1) :
+                   volumeFraction >= 0.0001 ? (volumeFraction * 100).toFixed(3) :
+                   (volumeFraction * 100).toExponential(1),
+            unit: '%',
+            sub: volumeFraction >= 1 ? 'THE LOCH IS FULL OF OYSTERS' :
+                 (clamped * OYSTER_VOL_M3).toFixed(0) + ' m³ of oyster',
+          }),
+        ),
+      ),
+    ),
+
+    // Cross section
+    React.createElement('div', { style: { width: '100%', marginBottom: 20, marginTop: 10 }},
+      React.createElement('div', { style: {
+        fontSize: 9, color: '#444', letterSpacing: '0.1em', textTransform: 'uppercase',
+        marginBottom: 6, textAlign: 'center',
+      }}, 'LONGITUDINAL SECTION'),
+      React.createElement(CrossSection, { oysterCount: clamped, width: 660, height: 130 }),
+    ),
+
+    // Milestones
+    React.createElement('div', { style: { marginTop: 10, marginBottom: 20 }},
+      React.createElement('div', { style: {
+        fontSize: 9, color: '#444', letterSpacing: '0.1em', textTransform: 'uppercase',
+        marginBottom: 10, textAlign: 'center',
+      }}, 'MILESTONES'),
+      React.createElement(Milestones, { oysterCount: clamped }),
+    ),
+
+    // Footer
+    React.createElement('div', { style: {
+      textAlign: 'center', padding: '20px 0', borderTop: '1px solid #111',
+      fontSize: 9, color: '#333', lineHeight: 1.6,
+    }},
+      React.createElement('div', null, 'Carbon budget: Lee et al. (2024) Aquatic Conservation 34(1) e4030'),
+      React.createElement('div', null, 'Bathymetry: UKHO chart data via i-Boating'),
+      React.createElement('div', null, 'Loch volume ≈ 7.7 million m³ · Surface ≈ 67 ha · Max depth 35 m'),
+    ),
+  );
+}
+
+ReactDOM.render(React.createElement(App), document.getElementById('root'));
+</script>
+</body>
+</html>
